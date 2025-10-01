@@ -32,10 +32,789 @@
   <script type="text/babel">
     const { Calculator, Settings, Moon, Sun, Copy, CheckCircle, AlertCircle } = lucide;
 
-    // [QUI INCOLLA TUTTO IL CODICE REACT DELL'APP - dal const SYMBOLS fino alla fine]
-    // Copia tutto il contenuto dell'artifact che ti ho creato prima
-  </script>
+    // ==================== SYMBOL PROFILES ====================
+const SYMBOLS: Record<string, SymbolProfile> = {
+  EURUSD: {
+    name: 'EURUSD',
+    class: 'FX',
+    pipSize: 0.0001,
+    contractSize: 100000,
+    tickValue: 10,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 100,
+    baseCcy: 'EUR',
+    quoteCcy: 'USD'
+  },
+  GBPUSD: {
+    name: 'GBPUSD',
+    class: 'FX',
+    pipSize: 0.0001,
+    contractSize: 100000,
+    tickValue: 10,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 100,
+    baseCcy: 'GBP',
+    quoteCcy: 'USD'
+  },
+  USDJPY: {
+    name: 'USDJPY',
+    class: 'FX',
+    pipSize: 0.01,
+    contractSize: 100000,
+    tickValue: 1000,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 100,
+    baseCcy: 'USD',
+    quoteCcy: 'JPY'
+  },
+  XAUUSD: {
+    name: 'XAUUSD',
+    class: 'Metal',
+    pipSize: 0.1,
+    contractSize: 100,
+    tickValue: 10,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 50,
+    baseCcy: 'XAU',
+    quoteCcy: 'USD'
+  },
+  US30: {
+    name: 'US30',
+    class: 'Index',
+    pipSize: 1,
+    contractSize: 10,
+    tickValue: 10,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 20,
+    baseCcy: 'USD',
+    quoteCcy: 'USD'
+  },
+  BTCUSD: {
+    name: 'BTCUSD',
+    class: 'Crypto',
+    pipSize: 1,
+    contractSize: 1,
+    tickValue: 1,
+    lotStep: 0.01,
+    minLot: 0.01,
+    maxLot: 10,
+    baseCcy: 'BTC',
+    quoteCcy: 'USD'
+  }
+};
 
+// ==================== CALCULATION ENGINE ====================
+class PositionSizeCalculator {
+  static calculate(input: CalcInput, account: AccountSettings, symbol: SymbolProfile): CalcResult {
+    const warnings: string[] = [];
+    
+    // 1. Calcola Risk Amount
+    let riskAmount: number;
+    if (input.riskMode === 'percent') {
+      riskAmount = input.balance * (input.riskValue / 100);
+    } else {
+      riskAmount = input.riskValue;
+    }
+
+    // 2. Calcola Stop Loss in pips
+    const slPips = Math.abs(input.entry - input.stop) / symbol.pipSize;
+    
+    if (slPips === 0) {
+      warnings.push('Stop Loss è zero! Impossibile calcolare.');
+      return this.createErrorResult(warnings);
+    }
+
+    // 3. Calcola Pip Value per 1 lot
+    const pipValue1Lot = symbol.tickValue;
+
+    // 4. Calcola Lot Size
+    let lot = riskAmount / (slPips * pipValue1Lot);
+    
+    // 5. Arrotonda al lot step
+    lot = Math.floor(lot / symbol.lotStep) * symbol.lotStep;
+    lot = Math.max(symbol.minLot, Math.min(symbol.maxLot, lot));
+
+    // 6. Validazioni lot
+    if (lot < symbol.minLot) {
+      warnings.push(`Lot calcolato (${lot.toFixed(2)}) sotto il minimo (${symbol.minLot})`);
+      lot = symbol.minLot;
+    }
+    if (lot > symbol.maxLot) {
+      warnings.push(`Lot calcolato (${lot.toFixed(2)}) sopra il massimo (${symbol.maxLot})`);
+      lot = symbol.maxLot;
+    }
+
+    // 7. Calcola Margine Richiesto
+    const notionalValue = input.entry * symbol.contractSize * lot;
+    const marginRequired = notionalValue / account.leverage;
+    const marginAvailable = input.balance - marginRequired;
+
+    if (marginAvailable < 0) {
+      warnings.push('Margine insufficiente! Riduci il lot size o aumenta la leva.');
+    }
+
+    // 8. Calcola R:R se TP presente
+    let rr: number | undefined;
+    let tpPips: number | undefined;
+    if (input.tp) {
+      tpPips = Math.abs(input.entry - input.tp) / symbol.pipSize;
+      rr = tpPips / slPips;
+    }
+
+    // 9. Ricalcola risk amount effettivo
+    const effectiveRiskAmount = slPips * pipValue1Lot * lot;
+
+    return {
+      lot: parseFloat(lot.toFixed(2)),
+      riskAmount: parseFloat(effectiveRiskAmount.toFixed(2)),
+      pipValuePerLot: parseFloat(pipValue1Lot.toFixed(2)),
+      marginRequired: parseFloat(marginRequired.toFixed(2)),
+      marginAvailable: parseFloat(marginAvailable.toFixed(2)),
+      rr: rr ? parseFloat(rr.toFixed(2)) : undefined,
+      slPips: parseFloat(slPips.toFixed(1)),
+      tpPips: tpPips ? parseFloat(tpPips.toFixed(1)) : undefined,
+      warnings,
+      notionalValue: parseFloat(notionalValue.toFixed(2))
+    };
+  }
+
+  private static createErrorResult(warnings: string[]): CalcResult {
+    return {
+      lot: 0,
+      riskAmount: 0,
+      pipValuePerLot: 0,
+      marginRequired: 0,
+      marginAvailable: 0,
+      slPips: 0,
+      warnings,
+      notionalValue: 0
+    };
+  }
+}
+
+// ==================== MAIN COMPONENT ====================
+export default function PositionSizeCalculatorApp() {
+  const [darkMode, setDarkMode] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  
+  // Account Settings
+  const [account, setAccount] = useState<AccountSettings>({
+    baseCurrency: 'EUR',
+    leverage: 30,
+    brokerName: 'Generic Broker'
+  });
+
+  // Input State
+  const [balance, setBalance] = useState<string>('2000');
+  const [riskMode, setRiskMode] = useState<'percent' | 'fixed'>('percent');
+  const [riskValue, setRiskValue] = useState<string>('1');
+  const [entry, setEntry] = useState<string>('1.10000');
+  const [stop, setStop] = useState<string>('1.09850');
+  const [tp, setTp] = useState<string>('');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('EURUSD');
+
+  // Result State
+  const [result, setResult] = useState<CalcResult | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Load dark mode preference
+  useEffect(() => {
+    const savedMode = localStorage.getItem('darkMode');
+    if (savedMode) {
+      setDarkMode(savedMode === 'true');
+    }
+  }, []);
+
+  // Save dark mode preference
+  useEffect(() => {
+    localStorage.setItem('darkMode', darkMode.toString());
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [darkMode]);
+
+  // Calculate on input change
+  useEffect(() => {
+    calculatePosition();
+  }, [balance, riskMode, riskValue, entry, stop, tp, selectedSymbol, account]);
+
+  const calculatePosition = () => {
+    const input: CalcInput = {
+      balance: parseFloat(balance) || 0,
+      riskMode,
+      riskValue: parseFloat(riskValue) || 0,
+      entry: parseFloat(entry) || 0,
+      stop: parseFloat(stop) || 0,
+      tp: tp ? parseFloat(tp) : undefined,
+      symbolName: selectedSymbol
+    };
+
+    const symbol = SYMBOLS[selectedSymbol];
+    const calcResult = PositionSizeCalculator.calculate(input, account, symbol);
+    setResult(calcResult);
+  };
+
+  const copyResults = () => {
+    if (!result) return;
+    
+    const text = `
+Position Size Calculator Results
+Symbol: ${selectedSymbol}
+Lot Size: ${result.lot}
+Risk Amount: ${result.riskAmount} ${account.baseCurrency}
+SL: ${result.slPips} pips
+${result.tpPips ? `TP: ${result.tpPips} pips` : ''}
+${result.rr ? `R:R = 1:${result.rr}` : ''}
+Margin Required: ${result.marginRequired} ${account.baseCurrency}
+Margin Available: ${result.marginAvailable} ${account.baseCurrency}
+    `.trim();
+    
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className={`min-h-screen transition-colors duration-200 ${darkMode ? 'dark bg-gray-900' : 'bg-gray-50'}`}>
+      {/* Header */}
+      <header className={`${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'} border-b`}>
+        <div className="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <Calculator className={`w-8 h-8 ${darkMode ? 'text-blue-400' : 'text-blue-600'}`} />
+            <div>
+              <h1 className={`text-xl font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                Position Size Calculator Pro
+              </h1>
+              <p className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                Calcola il lot size ottimale per il tuo trade
+              </p>
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <button
+              onClick={() => setShowSettings(!showSettings)}
+              className={`p-2 rounded-lg transition-colors ${
+                darkMode 
+                  ? 'hover:bg-gray-700 text-gray-300' 
+                  : 'hover:bg-gray-100 text-gray-700'
+              }`}
+            >
+              <Settings className="w-5 h-5" />
+            </button>
+            <button
+              onClick={() => setDarkMode(!darkMode)}
+              className={`p-2 rounded-lg transition-colors ${
+                darkMode 
+                  ? 'hover:bg-gray-700 text-gray-300' 
+                  : 'hover:bg-gray-100 text-gray-700'
+              }`}
+            >
+              {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Settings Modal */}
+      {showSettings && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded-lg p-6 max-w-md w-full`}>
+            <h2 className={`text-lg font-bold mb-4 ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+              Account Settings
+            </h2>
+            
+            <div className="space-y-4">
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Base Currency
+                </label>
+                <select
+                  value={account.baseCurrency}
+                  onChange={(e) => setAccount({...account, baseCurrency: e.target.value as any})}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                >
+                  <option value="EUR">EUR</option>
+                  <option value="USD">USD</option>
+                  <option value="GBP">GBP</option>
+                </select>
+              </div>
+
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Leverage (1:X)
+                </label>
+                <input
+                  type="number"
+                  value={account.leverage}
+                  onChange={(e) => setAccount({...account, leverage: parseFloat(e.target.value) || 30})}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                />
+              </div>
+
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Broker Name
+                </label>
+                <input
+                  type="text"
+                  value={account.brokerName}
+                  onChange={(e) => setAccount({...account, brokerName: e.target.value})}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                />
+              </div>
+            </div>
+
+            <button
+              onClick={() => setShowSettings(false)}
+              className="mt-6 w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-lg transition-colors"
+            >
+              Chiudi
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="max-w-7xl mx-auto px-4 py-6">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Input Panel */}
+          <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded-lg shadow-lg p-6`}>
+            <h2 className={`text-lg font-bold mb-4 ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+              Parametri di Trading
+            </h2>
+
+            <div className="space-y-4">
+              {/* Symbol */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Simbolo
+                </label>
+                <select
+                  value={selectedSymbol}
+                  onChange={(e) => setSelectedSymbol(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                >
+                  {Object.keys(SYMBOLS).map(sym => (
+                    <option key={sym} value={sym}>
+                      {sym} ({SYMBOLS[sym].class})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Balance */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Balance / Equity ({account.baseCurrency})
+                </label>
+                <input
+                  type="number"
+                  value={balance}
+                  onChange={(e) => setBalance(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                  placeholder="2000"
+                />
+              </div>
+
+              {/* Risk Mode */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Modalità Rischio
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setRiskMode('percent')}
+                    className={`flex-1 py-2 rounded-lg transition-colors ${
+                      riskMode === 'percent'
+                        ? 'bg-blue-600 text-white'
+                        : darkMode
+                        ? 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                    }`}
+                  >
+                    Percentuale %
+                  </button>
+                  <button
+                    onClick={() => setRiskMode('fixed')}
+                    className={`flex-1 py-2 rounded-lg transition-colors ${
+                      riskMode === 'fixed'
+                        ? 'bg-blue-600 text-white'
+                        : darkMode
+                        ? 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                    }`}
+                  >
+                    Fisso {account.baseCurrency}
+                  </button>
+                </div>
+              </div>
+
+              {/* Risk Value */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  {riskMode === 'percent' ? 'Rischio (%)' : `Rischio (${account.baseCurrency})`}
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={riskValue}
+                  onChange={(e) => setRiskValue(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                  placeholder={riskMode === 'percent' ? '1' : '20'}
+                />
+              </div>
+
+              {/* Entry Price */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Prezzo di Entrata
+                </label>
+                <input
+                  type="number"
+                  step="0.00001"
+                  value={entry}
+                  onChange={(e) => setEntry(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                  placeholder="1.10000"
+                />
+              </div>
+
+              {/* Stop Loss */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Stop Loss
+                </label>
+                <input
+                  type="number"
+                  step="0.00001"
+                  value={stop}
+                  onChange={(e) => setStop(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                  placeholder="1.09850"
+                />
+              </div>
+
+              {/* Take Profit (Optional) */}
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  Take Profit (opzionale)
+                </label>
+                <input
+                  type="number"
+                  step="0.00001"
+                  value={tp}
+                  onChange={(e) => setTp(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    darkMode 
+                      ? 'bg-gray-700 border-gray-600 text-white' 
+                      : 'bg-white border-gray-300 text-gray-900'
+                  }`}
+                  placeholder="1.10300"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Results Panel */}
+          <div className="space-y-6">
+            {/* Main Results */}
+            <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded-lg shadow-lg p-6`}>
+              <div className="flex items-center justify-between mb-4">
+                <h2 className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                  Risultati
+                </h2>
+                <button
+                  onClick={copyResults}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg transition-colors ${
+                    copied
+                      ? 'bg-green-600 text-white'
+                      : darkMode
+                      ? 'bg-gray-700 text-gray-300 hover:bg-gray-600'
+                      : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                  }`}
+                >
+                  {copied ? <CheckCircle className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  {copied ? 'Copiato!' : 'Copia'}
+                </button>
+              </div>
+
+              {result && (
+                <div className="space-y-4">
+                  {/* Lot Size - Highlighted */}
+                  <div className={`${darkMode ? 'bg-blue-900/30 border-blue-700' : 'bg-blue-50 border-blue-200'} border-2 rounded-lg p-4`}>
+                    <div className="text-sm font-medium text-blue-600 dark:text-blue-400 mb-1">
+                      LOT SIZE CONSIGLIATO
+                    </div>
+                    <div className={`text-3xl font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {result.lot}
+                    </div>
+                    <div className={`text-sm mt-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                      Min: {SYMBOLS[selectedSymbol].minLot} | Max: {SYMBOLS[selectedSymbol].maxLot} | Step: {SYMBOLS[selectedSymbol].lotStep}
+                    </div>
+                  </div>
+
+                  {/* Risk Details */}
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                      <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                        Rischio Effettivo
+                      </div>
+                      <div className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                        {result.riskAmount} {account.baseCurrency}
+                      </div>
+                    </div>
+
+                    <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                      <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                        Stop Loss
+                      </div>
+                      <div className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                        {result.slPips} pips
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Pip Value */}
+                  <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                    <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                      Valore per Pip (1 lot)
+                    </div>
+                    <div className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {result.pipValuePerLot} {account.baseCurrency}
+                    </div>
+                  </div>
+
+                  {/* Margin */}
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                      <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                        Margine Richiesto
+                      </div>
+                      <div className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                        {result.marginRequired} {account.baseCurrency}
+                      </div>
+                    </div>
+
+                    <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                      <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                        Margine Disponibile
+                      </div>
+                      <div className={`text-lg font-bold ${
+                        result.marginAvailable >= 0
+                          ? 'text-green-600 dark:text-green-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}>
+                        {result.marginAvailable} {account.baseCurrency}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* R:R Ratio */}
+                  {result.rr && (
+                    <div className={`${darkMode ? 'bg-green-900/30 border-green-700' : 'bg-green-50 border-green-200'} border rounded-lg p-3`}>
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                            Risk:Reward Ratio
+                          </div>
+                          <div className="text-xl font-bold text-green-600 dark:text-green-400">
+                            1:{result.rr}
+                          </div>
+                        </div>
+                        <TrendingUp className="w-8 h-8 text-green-600 dark:text-green-400" />
+                      </div>
+                      {result.tpPips && (
+                        <div className={`text-xs mt-2 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                          Take Profit: {result.tpPips} pips
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Warnings */}
+                  {result.warnings.length > 0 && (
+                    <div className={`${darkMode ? 'bg-red-900/30 border-red-700' : 'bg-red-50 border-red-200'} border rounded-lg p-3`}>
+                      <div className="flex items-center gap-2 mb-2">
+                        <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400" />
+                        <div className="text-sm font-bold text-red-600 dark:text-red-400">
+                          Attenzione
+                        </div>
+                      </div>
+                      <ul className="space-y-1">
+                        {result.warnings.map((warning, idx) => (
+                          <li key={idx} className={`text-sm ${darkMode ? 'text-red-300' : 'text-red-700'}`}>
+                            • {warning}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Notional Value */}
+                  <div className={`${darkMode ? 'bg-gray-700' : 'bg-gray-50'} rounded-lg p-3`}>
+                    <div className={`text-xs font-medium mb-1 ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                      Valore Nozionale
+                    </div>
+                    <div className={`text-lg font-bold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {result.notionalValue.toLocaleString()} {account.baseCurrency}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Symbol Info */}
+            <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded-lg shadow-lg p-6`}>
+              <h3 className={`text-lg font-bold mb-4 ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                Specifiche Simbolo
+              </h3>
+              {SYMBOLS[selectedSymbol] && (
+                <div className="space-y-2">
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Classe:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].class}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Pip Size:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].pipSize}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Contract Size:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].contractSize.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Lot Step:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].lotStep}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Min Lot:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].minLot}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Max Lot:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].maxLot}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Base/Quote:</span>
+                    <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {SYMBOLS[selectedSymbol].baseCcy}/{SYMBOLS[selectedSymbol].quoteCcy}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Account Info */}
+            <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded-lg shadow-lg p-6`}>
+              <h3 className={`text-lg font-bold mb-4 ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                Info Account
+              </h3>
+              <div className="space-y-2">
+                <div className="flex justify-between">
+                  <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Broker:</span>
+                  <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                    {account.brokerName}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Valuta:</span>
+                  <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                    {account.baseCurrency}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>Leva:</span>
+                  <span className={`text-sm font-semibold ${darkMode ? 'text-white' : 'text-gray-900'}`}>
+                    1:{account.leverage}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Disclaimer */}
+        <div className={`mt-8 ${darkMode ? 'bg-yellow-900/20 border-yellow-700' : 'bg-yellow-50 border-yellow-200'} border rounded-lg p-4`}>
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-yellow-600 dark:text-yellow-400 flex-shrink-0 mt-0.5" />
+            <div>
+              <h4 className={`font-bold text-sm mb-1 ${darkMode ? 'text-yellow-400' : 'text-yellow-800'}`}>
+                Disclaimer Educativo
+              </h4>
+              <p className={`text-sm ${darkMode ? 'text-yellow-300' : 'text-yellow-700'}`}>
+                Questo calcolatore è uno strumento educativo e non costituisce consulenza finanziaria. 
+                Il trading comporta rischi significativi. Verifica sempre i calcoli e consulta il tuo broker 
+                per le specifiche esatte. L'utente è responsabile delle proprie decisioni di trading.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <footer className={`mt-8 text-center ${darkMode ? 'text-gray-500' : 'text-gray-600'}`}>
+          <p className="text-sm">
+            Position Size Calculator Pro v1.0 | 100% Gratis | Open Source
+          </p>
+          <p className="text-xs mt-1">
+            Realizzato per trader retail, signal providers e community
+          </p>
+        </footer>
+      </main>
+    </div>
+  );
+}
+  
   <script>
     // Registrazione Service Worker
     if ('serviceWorker' in navigator) {
@@ -51,4 +830,5 @@
     }
   </script>
 </body>
+
 </html>
